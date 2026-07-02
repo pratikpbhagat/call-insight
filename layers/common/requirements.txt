@@ -1,0 +1,3 @@
+# boto3/botocore are already present in the Lambda Python runtime;
+# listed here only so `sam build` resolves a consistent version locally.
+boto3>=1.34

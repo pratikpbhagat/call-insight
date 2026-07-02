@@ -1,0 +1,16 @@
+# SAM build/deploy artifacts
+.aws-sam/
+samconfig.toml
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Editor/OS
+.DS_Store
+.vscode/
+.idea/

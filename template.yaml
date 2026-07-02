@@ -1,0 +1,547 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  CallInsight — event-driven pipeline that transcribes call recordings,
+  summarizes them with Claude, and emails structured summaries + a weekly digest.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  ClaudeApiSecretArn:
+    Type: String
+    Description: >
+      ARN of the Secrets Manager secret holding the Anthropic API key
+      (create out-of-band, e.g. `aws secretsmanager create-secret --name
+      call-insight/claude-api-key --secret-string '{"api_key":"sk-ant-..."}'`).
+
+  SummaryFromEmail:
+    Type: String
+    Description: SES-verified "from" address for per-call summary emails.
+
+  SummaryToEmail:
+    Type: String
+    Description: Address that receives per-call summary emails.
+
+  DigestToEmail:
+    Type: String
+    Description: Address that receives the weekly digest ("the bosses' email").
+
+  AlertEmailAddress:
+    Type: String
+    Default: ''
+    Description: Optional email subscribed to the pipeline-failure SNS topic.
+
+  AudioRetentionDays:
+    Type: Number
+    Default: 180
+    Description: Days to retain original audio in /archive/ before expiry.
+
+  TranscriptRetentionDays:
+    Type: Number
+    Default: 1095
+    Description: Days to retain transcripts/summaries before expiry (~3 years).
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmailAddress, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 60
+    MemorySize: 256
+    Architectures: [x86_64]
+    Tracing: Active
+    Environment:
+      Variables:
+        CALLS_TABLE_NAME: !Ref CallsTable
+        BUCKET_NAME: !Ref CallInsightBucket
+        ENVIRONMENT: !Ref Environment
+        ALERTS_TOPIC_ARN: !Ref AlertsTopic
+
+Resources:
+
+  # ---------------------------------------------------------------------
+  # Storage
+  # ---------------------------------------------------------------------
+
+  CallInsightBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'call-insight-${Environment}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireArchivedAudio
+            Status: Enabled
+            Prefix: archive/
+            ExpirationInDays: !Ref AudioRetentionDays
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+          - Id: TransitionAndExpireTranscripts
+            Status: Enabled
+            Prefix: transcripts/
+            ExpirationInDays: !Ref TranscriptRetentionDays
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 90
+          - Id: TransitionAndExpireSummaries
+            Status: Enabled
+            Prefix: summaries/
+            ExpirationInDays: !Ref TranscriptRetentionDays
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 90
+          - Id: ExpireFailedAfterReview
+            Status: Enabled
+            Prefix: failed/
+            ExpirationInDays: 365
+
+  CallsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'call-insight-calls-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: call_id
+          AttributeType: S
+        - AttributeName: gsi1_pk
+          AttributeType: S
+        - AttributeName: call_datetime
+          AttributeType: S
+      KeySchema:
+        - AttributeName: call_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi_by_date
+          KeySchema:
+            - AttributeName: gsi1_pk
+              KeyType: HASH
+            - AttributeName: call_datetime
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ---------------------------------------------------------------------
+  # Messaging: SQS (+DLQ) between async stages, SNS for failure alerts
+  # ---------------------------------------------------------------------
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'call-insight-alerts-${Environment}'
+
+  AlertsTopicEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmailAddress
+
+  SummarizeDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'call-insight-summarize-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  SummarizeQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'call-insight-summarize-${Environment}'
+      VisibilityTimeout: 120
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SummarizeDLQ.Arn
+        maxReceiveCount: 5
+
+  EmailDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'call-insight-email-dlq-${Environment}'
+      MessageRetentionPeriod: 1209600
+
+  EmailQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'call-insight-email-${Environment}'
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EmailDLQ.Arn
+        maxReceiveCount: 5
+
+  # ---------------------------------------------------------------------
+  # Shared Lambda layer (common/*.py: db, s3, logging, filename parsing)
+  # ---------------------------------------------------------------------
+
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub 'call-insight-common-${Environment}'
+      ContentUri: layers/common/
+      CompatibleRuntimes: [python3.12]
+      RetentionPolicy: Delete
+    Metadata:
+      BuildMethod: python3.12
+
+  # ---------------------------------------------------------------------
+  # 5.1 Ingest & Trigger Transcribe
+  # ---------------------------------------------------------------------
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'call-insight-ingest-${Environment}'
+      CodeUri: functions/ingest/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          TRANSCRIBE_OUTPUT_PREFIX: transcripts/raw
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CallInsightBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - transcribe:StartTranscriptionJob
+                - transcribe:GetTranscriptionJob
+              Resource: '*'
+      Events:
+        IncomingRecording:
+          Type: S3
+          Properties:
+            Bucket: !Ref CallInsightBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: incoming/
+
+  # ---------------------------------------------------------------------
+  # 5.2 Process Transcript (fires on Transcribe job state change)
+  # ---------------------------------------------------------------------
+
+  ProcessTranscriptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'call-insight-process-transcript-${Environment}'
+      CodeUri: functions/process_transcript/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          SUMMARIZE_QUEUE_URL: !Ref SummarizeQueue
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CallInsightBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt SummarizeQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - transcribe:GetTranscriptionJob
+              Resource: '*'
+      Events:
+        TranscribeJobStateChange:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.transcribe]
+              detail-type: ['Transcribe Job State Change']
+              detail:
+                TranscriptionJobStatus: [COMPLETED, FAILED]
+
+  # ---------------------------------------------------------------------
+  # 5.3 Summarize (Claude API), triggered off SummarizeQueue
+  # ---------------------------------------------------------------------
+
+  SummarizeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'call-insight-summarize-${Environment}'
+      CodeUri: functions/summarize/
+      Handler: app.handler
+      Timeout: 90
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          CLAUDE_API_SECRET_ARN: !Ref ClaudeApiSecretArn
+          EMAIL_QUEUE_URL: !Ref EmailQueue
+          CLAUDE_MODEL: claude-sonnet-5
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CallInsightBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt EmailQueue.QueueName
+        - SQSPollerPolicy:
+            QueueName: !GetAtt SummarizeQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref ClaudeApiSecretArn
+      Events:
+        SummarizeQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SummarizeQueue.Arn
+            BatchSize: 1
+
+  # ---------------------------------------------------------------------
+  # 5.4 Send Per-Call Email, triggered off EmailQueue
+  # ---------------------------------------------------------------------
+
+  SendEmailFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'call-insight-send-email-${Environment}'
+      CodeUri: functions/send_email/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          SUMMARY_FROM_EMAIL: !Ref SummaryFromEmail
+          SUMMARY_TO_EMAIL: !Ref SummaryToEmail
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CallInsightBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - SQSPollerPolicy:
+            QueueName: !GetAtt EmailQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendRawEmail
+              Resource: '*'
+      Events:
+        EmailQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt EmailQueue.Arn
+            BatchSize: 1
+
+  # ---------------------------------------------------------------------
+  # 5.5 Weekly Digest, triggered by EventBridge scheduled rule
+  # ---------------------------------------------------------------------
+
+  WeeklyDigestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'call-insight-weekly-digest-${Environment}'
+      CodeUri: functions/weekly_digest/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Environment:
+        Variables:
+          DIGEST_TO_EMAIL: !Ref DigestToEmail
+          SUMMARY_FROM_EMAIL: !Ref SummaryFromEmail
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref CallsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendRawEmail
+              Resource: '*'
+      Events:
+        WeeklySchedule:
+          Type: Schedule
+          Properties:
+            Schedule: 'cron(0 8 ? * MON *)'
+            Description: Every Monday 8am UTC
+
+  # ---------------------------------------------------------------------
+  # 5.6 Error Handler — consumes both DLQs once retries are exhausted
+  # ---------------------------------------------------------------------
+
+  DLQHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'call-insight-dlq-handler-${Environment}'
+      CodeUri: functions/dlq_handler/
+      Handler: app.handler
+      Layers: [!Ref CommonLayer]
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CallInsightBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertsTopic.TopicName
+        - SQSPollerPolicy:
+            QueueName: !GetAtt SummarizeDLQ.QueueName
+        - SQSPollerPolicy:
+            QueueName: !GetAtt EmailDLQ.QueueName
+      Events:
+        SummarizeDLQEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SummarizeDLQ.Arn
+            BatchSize: 1
+        EmailDLQEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt EmailDLQ.Arn
+            BatchSize: 1
+
+  # ---------------------------------------------------------------------
+  # CloudWatch Alarms — Lambda error rates + DLQ depth
+  # ---------------------------------------------------------------------
+
+  IngestErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'call-insight-ingest-errors-${Environment}'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref IngestFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  ProcessTranscriptErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'call-insight-process-transcript-errors-${Environment}'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessTranscriptFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  SummarizeErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'call-insight-summarize-errors-${Environment}'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SummarizeFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  SendEmailErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'call-insight-send-email-errors-${Environment}'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SendEmailFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  WeeklyDigestErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'call-insight-weekly-digest-errors-${Environment}'
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WeeklyDigestFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  SummarizeDLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'call-insight-summarize-dlq-depth-${Environment}'
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SummarizeDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  EmailDLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'call-insight-email-dlq-depth-${Environment}'
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EmailDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+Outputs:
+  BucketName:
+    Value: !Ref CallInsightBucket
+  CallsTableName:
+    Value: !Ref CallsTable
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
